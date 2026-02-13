@@ -1,4 +1,5 @@
 import type { IDataObject } from 'n8n-workflow';
+import { mockLogger } from '@n8n/backend-test-utils';
 import type {
 	ProjectSecretsProviderAccessRepository,
 	SecretsProviderConnection,
@@ -7,6 +8,7 @@ import type {
 import { mock } from 'jest-mock-extended';
 
 import { CREDENTIAL_BLANKING_VALUE } from '@/constants';
+import { NotFoundError } from '@/errors/response-errors/not-found.error';
 import type { ExternalSecretsManager } from '@/modules/external-secrets.ee/external-secrets-manager.ee';
 import type { RedactionService } from '@/modules/external-secrets.ee/redaction.service.ee';
 import { SecretsProvidersConnectionsService } from '@/modules/external-secrets.ee/secrets-providers-connections.service.ee';
@@ -23,6 +25,7 @@ describe('SecretsProvidersConnectionsService', () => {
 	};
 
 	const service = new SecretsProvidersConnectionsService(
+		mockLogger(),
 		mockRepository,
 		mockProjectAccessRepository,
 		mockCipher as any,
@@ -196,6 +199,149 @@ describe('SecretsProvidersConnectionsService', () => {
 
 		it('should return empty object for empty connections', () => {
 			expect(service.toSecretCompletionsResponse([])).toEqual({});
+		});
+	});
+
+	describe('reloadProjectConnectionSecrets', () => {
+		it('should reload all connections for a project', async () => {
+			const connections = [
+				{ providerKey: 'conn-1' },
+				{ providerKey: 'conn-2' },
+				{ providerKey: 'conn-3' },
+			] as SecretsProviderConnection[];
+
+			mockRepository.findByProjectId.mockResolvedValue(connections);
+			mockExternalSecretsManager.updateProvider.mockResolvedValue(undefined);
+
+			const result = await service.reloadProjectConnectionSecrets('project-1');
+
+			expect(result).toEqual({
+				success: true,
+				providers: {
+					'conn-1': { success: true },
+					'conn-2': { success: true },
+					'conn-3': { success: true },
+				},
+			});
+			expect(mockRepository.findByProjectId).toHaveBeenCalledWith('project-1');
+			expect(mockExternalSecretsManager.updateProvider).toHaveBeenCalledTimes(3);
+			expect(mockExternalSecretsManager.updateProvider).toHaveBeenCalledWith('conn-1');
+			expect(mockExternalSecretsManager.updateProvider).toHaveBeenCalledWith('conn-2');
+			expect(mockExternalSecretsManager.updateProvider).toHaveBeenCalledWith('conn-3');
+		});
+
+		it('should return success when project has no connections', async () => {
+			mockRepository.findByProjectId.mockResolvedValue([]);
+
+			const result = await service.reloadProjectConnectionSecrets('empty-project');
+
+			expect(result).toEqual({ success: true, providers: {} });
+			expect(mockExternalSecretsManager.updateProvider).not.toHaveBeenCalled();
+		});
+
+		it('should still attempt all providers when one fails', async () => {
+			const connections = [
+				{ providerKey: 'ok-conn' },
+				{ providerKey: 'failing-conn' },
+			] as SecretsProviderConnection[];
+
+			mockRepository.findByProjectId.mockResolvedValue(connections);
+			mockExternalSecretsManager.updateProvider
+				.mockResolvedValueOnce(undefined)
+				.mockRejectedValueOnce(new Error('Provider not connected'));
+
+			const result = await service.reloadProjectConnectionSecrets('project-1');
+
+			expect(result).toEqual({
+				success: false,
+				providers: {
+					'ok-conn': { success: true },
+					'failing-conn': { success: false },
+				},
+			});
+			expect(mockExternalSecretsManager.updateProvider).toHaveBeenCalledTimes(2);
+			expect(mockExternalSecretsManager.updateProvider).toHaveBeenCalledWith('ok-conn');
+			expect(mockExternalSecretsManager.updateProvider).toHaveBeenCalledWith('failing-conn');
+		});
+	});
+
+	describe('getConnectionForProject', () => {
+		it('should return connection when found by providerKey and projectId', async () => {
+			const connection = {
+				id: 1,
+				providerKey: 'my-aws',
+			} as unknown as SecretsProviderConnection;
+
+			mockRepository.findByProviderKeyAndProjectId.mockResolvedValue(connection);
+
+			const result = await service.getConnectionForProject('my-aws', 'project-1');
+			expect(result).toBe(connection);
+			expect(mockRepository.findByProviderKeyAndProjectId).toHaveBeenCalledWith(
+				'my-aws',
+				'project-1',
+			);
+		});
+
+		it('should throw NotFoundError when connection does not exist', async () => {
+			mockRepository.findByProviderKeyAndProjectId.mockResolvedValue(null);
+
+			await expect(service.getConnectionForProject('missing', 'project-1')).rejects.toThrow(
+				NotFoundError,
+			);
+			expect(mockRepository.findByProviderKeyAndProjectId).toHaveBeenCalledWith(
+				'missing',
+				'project-1',
+			);
+		});
+
+		it('should throw NotFoundError when connection does not belong to the project', async () => {
+			mockRepository.findByProviderKeyAndProjectId.mockResolvedValue(null);
+
+			await expect(service.getConnectionForProject('my-aws', 'project-1')).rejects.toThrow(
+				NotFoundError,
+			);
+		});
+	});
+
+	describe('deleteConnectionForProject', () => {
+		const deletedConnection = {
+			id: 1,
+			providerKey: 'my-aws',
+			type: 'awsSecretsManager',
+			encryptedSettings: '{"apiKey":"secret"}',
+			projectAccess: [],
+		} as unknown as SecretsProviderConnection;
+
+		it('should delete connection and sync provider when found', async () => {
+			mockRepository.removeByProviderKeyAndProjectId.mockResolvedValue(deletedConnection);
+
+			const result = await service.deleteConnectionForProject('my-aws', 'project-1');
+
+			expect(result).toBe(deletedConnection);
+			expect(mockRepository.removeByProviderKeyAndProjectId).toHaveBeenCalledWith(
+				'my-aws',
+				'project-1',
+			);
+			expect(mockProjectAccessRepository.deleteByConnectionId).toHaveBeenCalledWith(1);
+			expect(mockExternalSecretsManager.syncProviderConnection).toHaveBeenCalledWith('my-aws');
+		});
+
+		it('should throw NotFoundError when connection does not exist', async () => {
+			mockRepository.removeByProviderKeyAndProjectId.mockResolvedValue(null);
+
+			await expect(service.deleteConnectionForProject('missing', 'project-1')).rejects.toThrow(
+				NotFoundError,
+			);
+			expect(mockProjectAccessRepository.deleteByConnectionId).not.toHaveBeenCalled();
+			expect(mockExternalSecretsManager.syncProviderConnection).not.toHaveBeenCalled();
+		});
+
+		it('should throw NotFoundError when connection does not belong to the project', async () => {
+			mockRepository.removeByProviderKeyAndProjectId.mockResolvedValue(null);
+
+			await expect(service.deleteConnectionForProject('my-aws', 'other-project')).rejects.toThrow(
+				NotFoundError,
+			);
 		});
 	});
 
